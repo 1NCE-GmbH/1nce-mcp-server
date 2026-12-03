@@ -38,7 +38,8 @@ INSTRUCTIONS = """\
 Tools for the 1NCE IoT connectivity platform: SIMs, quotas, usage, SMS, orders and products.
 
 - Start with get_sim_overview for a single SIM; it combines details, status and quotas.
-- List tools return {items, page, page_size, has_more, next_page}. Page only when has_more is true.
+- Paginated list tools (orders, SIMs, events, SMS) return {items, page, page_size, has_more, next_page}.
+  Page only when has_more is true. get_all_products returns the full list.
 - Use the `fields` argument on list tools to keep responses small.
 - Tools that spend money or affect many SIMs (orders, top ups, extensions, transfers, limits)
   need explicit user approval. Never set confirm=true unless the user approved that exact action.
@@ -122,29 +123,43 @@ def _project(items: list[Any], fields: list[str] | None) -> list[Any]:
     return [{k: v for k, v in item.items() if k in keep} if isinstance(item, dict) else item for item in items]
 
 
-def _paged(data: Any, page: int, page_size: int, fields: list[str] | None) -> dict[str, Any]:
-    """Wrap a list response with pagination hints."""
+def _int_header(headers: Any, name: str) -> int | None:
+    try:
+        return int(headers.get(name))
+    except (TypeError, ValueError):
+        return None
+
+
+def _paged(data: Any, headers: Any, page: int, page_size: int, fields: list[str] | None) -> dict[str, Any]:
+    """Wrap a list response with pagination hints.
+
+    The API reports totals in ``X-Total-Pages`` / ``X-Total-Count`` headers (and
+    ``totalPages`` in the events body). When none are present, a page that is not
+    full is final; a full page is assumed to have a successor.
+    """
+    items = data
+    total_items = _int_header(headers, "X-Total-Count")
+    total_pages = _int_header(headers, "X-Total-Pages")
     if isinstance(data, dict) and isinstance(data.get("events"), list):
-        # Events come back as {events, totalEvents, totalPages}.
-        total_pages = int(data.get("totalPages") or 1)
-        has_more = page < total_pages
-        return {
-            "items": _project(data["events"], fields),
-            "total_items": data.get("totalEvents"),
-            "page": page,
-            "page_size": page_size,
-            "has_more": has_more,
-            "next_page": page + 1 if has_more else None,
-        }
-    items = data if isinstance(data, list) else []
-    has_more = len(items) >= page_size
-    return {
+        items = data["events"]
+        total_items = total_items if total_items is not None else data.get("totalEvents")
+        if total_pages is None and data.get("totalPages") is not None:
+            total_pages = int(data["totalPages"])
+    if not isinstance(items, list):
+        items = []
+    has_more = page < total_pages if total_pages is not None else len(items) >= page_size
+    result: dict[str, Any] = {
         "items": _project(items, fields),
         "page": page,
         "page_size": page_size,
         "has_more": has_more,
         "next_page": page + 1 if has_more else None,
     }
+    if total_items is not None:
+        result["total_items"] = total_items
+    if total_pages is not None:
+        result["total_pages"] = total_pages
+    return result
 
 
 def _ok(message: str, response: Any = None) -> dict[str, Any]:
@@ -175,8 +190,30 @@ async def _confirm(ctx: Context, message: str, confirm: bool) -> None:
         raise ToolError("The user did not approve this action. Nothing was changed.")
 
 
+def _list_iccids(iccids: list[str], limit: int = 25) -> str:
+    shown = ", ".join(iccids[:limit])
+    return f"{shown} and {len(iccids) - limit} more" if len(iccids) > limit else shown
+
+
+def _payment(method: str | None) -> str:
+    return f"payment method {method}" if method else "the account's default payment method"
+
+
 async def _api(method: str, path: str, **kwargs: Any) -> Any:
     return await get_client().request(method, path, **kwargs)
+
+
+async def _api_paged(
+    path: str,
+    page: int,
+    page_size: int,
+    fields: list[str] | None,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """GET a paginated list and wrap it with pagination hints."""
+    query = {"page": page, "pageSize": page_size, **(params or {})}
+    data, headers = await get_client().request_with_headers("GET", path, params=query)
+    return _paged(data, headers, page, page_size, fields)
 
 
 # --------------------------------------------------------------------------
@@ -185,9 +222,13 @@ async def _api(method: str, path: str, **kwargs: Any) -> Any:
 
 
 @read_tool
-async def get_all_products() -> Any:
-    """List available 1NCE products with pricing, package sizes and specifications."""
-    return await _api("GET", "/v1/products")
+async def get_all_products(fields: Fields = None) -> Any:
+    """List available 1NCE products with pricing, package sizes and specifications.
+
+    Not paginated: returns the full product list.
+    """
+    data = await _api("GET", "/v1/products")
+    return _project(data, fields) if isinstance(data, list) else data
 
 
 @read_tool
@@ -201,8 +242,7 @@ async def get_all_orders(
     fields: Fields = None,
 ) -> dict[str, Any]:
     """List orders of this account, paginated."""
-    data = await _api("GET", "/v1/orders", params={"page": page, "pageSize": page_size, "sort": sort})
-    return _paged(data, page, page_size, fields)
+    return await _api_paged("/v1/orders", page, page_size, fields, {"sort": sort})
 
 
 @read_tool
@@ -230,8 +270,7 @@ async def get_all_sims(
     fields: Fields = None,
 ) -> dict[str, Any]:
     """List SIMs of this account with filtering and pagination."""
-    data = await _api("GET", "/v1/sims", params={"page": page, "pageSize": page_size, "q": query, "sort": sort})
-    return _paged(data, page, page_size, fields)
+    return await _api_paged("/v1/sims", page, page_size, fields, {"q": query, "sort": sort})
 
 
 @read_tool
@@ -300,12 +339,7 @@ async def get_sim_events(
     fields: Fields = None,
 ) -> dict[str, Any]:
     """List network and status events of a SIM (attach, detach, status changes)."""
-    data = await _api(
-        "GET",
-        f"/v1/sims/{iccid}/events",
-        params={"page": page, "pageSize": page_size, "sort": sort},
-    )
-    return _paged(data, page, page_size, fields)
+    return await _api_paged(f"/v1/sims/{iccid}/events", page, page_size, fields, {"sort": sort})
 
 
 @read_tool
@@ -351,12 +385,7 @@ async def list_sim_sms(
     fields: Fields = None,
 ) -> dict[str, Any]:
     """List mobile-terminated (MT) and mobile-originated (MO) SMS of a SIM."""
-    data = await _api(
-        "GET",
-        f"/v1/sims/{iccid}/sms",
-        params={"page": page, "pageSize": page_size, "sort": sort},
-    )
-    return _paged(data, page, page_size, fields)
+    return await _api_paged(f"/v1/sims/{iccid}/sms", page, page_size, fields, {"sort": sort})
 
 
 @read_tool
@@ -421,7 +450,12 @@ async def update_sims_bulk(
     confirm: Confirm = False,
 ) -> dict[str, Any]:
     """Update status, label or IMEI lock of several SIMs in one request."""
-    await _confirm(ctx, f"Update the configuration of {len(updates)} SIM(s)?", confirm)
+    changes = "; ".join(
+        f"{u.iccid}: " + ", ".join(f"{k}={v}" for k, v in u.model_dump(exclude={"iccid"}, exclude_none=True).items())
+        for u in updates[:25]
+    )
+    more = f"; and {len(updates) - 25} more" if len(updates) > 25 else ""
+    await _confirm(ctx, f"Update the configuration of {len(updates)} SIM(s)? {changes}{more}", confirm)
     body = [u.model_dump(exclude_none=True) for u in updates]
     return _ok(f"{len(updates)} SIM(s) updated.", await _api("POST", "/v1/sims", json=body))
 
@@ -477,10 +511,15 @@ async def transfer_sims(
         body["iccid_ranges"] = [r.model_dump(by_alias=True) for r in iccid_ranges]
     if target_organisation is not None:
         body["target_organisation"] = target_organisation
+    targets = []
+    if iccids:
+        targets.append(f"SIMs {_list_iccids(iccids)}")
+    if iccid_ranges:
+        targets.append("ranges " + ", ".join(f"{r.from_}-{r.to}" for r in iccid_ranges[:25]))
     await _confirm(
         ctx,
-        f"Transfer SIMs ({len(iccids or [])} single, {len(iccid_ranges or [])} range(s)) "
-        f"to organisation {target_organisation or 'of the target account'}? This is hard to undo.",
+        f"Transfer {' and '.join(targets)} to organisation "
+        f"{target_organisation or 'of the target account'}? This is hard to undo.",
         confirm,
     )
     return _ok("SIM transfer requested.", await _api("POST", "/v1/sims/simTransfer", json=body))
@@ -541,12 +580,14 @@ async def create_order(
 ) -> dict[str, Any]:
     """Order additional 1NCE products (SIMs). This creates a billable order."""
     summary = ", ".join(f"{p.quantity} x product {p.productId}" for p in products)
-    await _confirm(ctx, f"Place a billable order: {summary}?", confirm)
     body: dict[str, Any] = {"products": [p.model_dump() for p in products]}
     if delivery_address:
         body["delivery_address"] = delivery_address.model_dump(exclude_none=True)
     if customer_reference:
         body["customer_reference"] = customer_reference
+    shipping = f", delivery address {body['delivery_address']}" if "delivery_address" in body else ""
+    reference = f", reference {customer_reference!r}" if customer_reference else ""
+    await _confirm(ctx, f"Place a billable order: {summary}{shipping}{reference}?", confirm)
     return _ok("Order created.", await _api("POST", "/v1/orders", json=body))
 
 
@@ -558,7 +599,7 @@ async def top_up_sim(
     confirm: Confirm = False,
 ) -> dict[str, Any]:
     """Top up the data and SMS volume of one SIM. This creates a billable order."""
-    await _confirm(ctx, f"Create a billable top up order for SIM {iccid}?", confirm)
+    await _confirm(ctx, f"Create a billable top up order for SIM {iccid} using {_payment(payment_method)}?", confirm)
     response = await _api("POST", f"/v1/sims/{iccid}/topup", params={"payment_method": payment_method})
     return _ok(f"Top up ordered for SIM {iccid}.", response)
 
@@ -571,7 +612,12 @@ async def top_up_sims(
     confirm: Confirm = False,
 ) -> dict[str, Any]:
     """Top up several SIMs at once. This creates a billable bulk order."""
-    await _confirm(ctx, f"Create a billable top up order for {len(iccids)} SIM(s)?", confirm)
+    await _confirm(
+        ctx,
+        f"Create a billable top up order for {len(iccids)} SIM(s) using {_payment(payment_method)}: "
+        f"{_list_iccids(iccids)}?",
+        confirm,
+    )
     response = await _api("POST", "/v1/sims/topup", params={"payment_method": payment_method}, json=iccids)
     return _ok(f"Top up ordered for {len(iccids)} SIM(s).", response)
 
@@ -585,7 +631,9 @@ async def set_auto_top_up(
 ) -> dict[str, Any]:
     """Enable or disable automatic top up for SIMs. Enabling can lead to future charges."""
     if enabled:
-        await _confirm(ctx, f"Enable automatic (billable) top up for {len(iccids)} SIM(s)?", confirm)
+        await _confirm(
+            ctx, f"Enable automatic (billable) top up for {len(iccids)} SIM(s): {_list_iccids(iccids)}?", confirm
+        )
     response = await _api("POST", "/v1/sims/autoTopup", json={"enabled": enabled, "iccids": iccids})
     return _ok(f"Auto top up {'enabled' if enabled else 'disabled'} for {len(iccids)} SIM(s).", response)
 
@@ -599,7 +647,12 @@ async def extend_sims(
     confirm: Confirm = False,
 ) -> dict[str, Any]:
     """Extend the lifetime of SIMs. This creates a billable order."""
-    await _confirm(ctx, f"Create a billable extension order for {len(iccids)} SIM(s)?", confirm)
+    await _confirm(
+        ctx,
+        f"Create a billable extension order for {len(iccids)} SIM(s) using {_payment(payment_method)}"
+        f"{f', switching to product {product_id}' if product_id is not None else ''}: {_list_iccids(iccids)}?",
+        confirm,
+    )
     body: dict[str, Any] = {"iccids": iccids}
     if product_id is not None:
         body["productId"] = product_id
@@ -688,22 +741,36 @@ def create_server(enable_write: bool | None = None) -> FastMCP:
 mcp = create_server()
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def check_http_bind(host: str, allow_unauthenticated: bool) -> None:
+    """Refuse to expose the account-wide credentials on the network by accident."""
+    if host not in LOOPBACK_HOSTS and not allow_unauthenticated:
+        raise SystemExit(
+            f"Refusing to bind to {host}: the HTTP transport has no built-in authentication and the server "
+            "holds account-wide 1NCE credentials. Bind to 127.0.0.1 and put an authenticating reverse proxy "
+            "in front, or pass --allow-unauthenticated if the network path is already protected."
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="1NCE IoT Platform MCP server")
     parser.add_argument("--transport", choices=["stdio", "http"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP host (default: loopback only)")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Allow binding the HTTP transport to a non-loopback host without authentication",
+    )
     parser.add_argument("--enable-write-tools", action="store_true", help="Same as ONCE_ENABLE_WRITE_TOOLS=true")
     args = parser.parse_args()
 
+    if args.transport == "http":
+        check_http_bind(args.host, args.allow_unauthenticated)
     server = create_server(True if args.enable_write_tools else None)
     if args.transport == "http":
-        if args.host not in ("127.0.0.1", "localhost", "::1"):
-            log.warning(
-                "Serving on %s without built-in authentication. The server holds account-wide "
-                "1NCE credentials; put it behind an authenticating proxy.",
-                args.host,
-            )
         server.run(transport="http", host=args.host, port=args.port)
     else:
         server.run()

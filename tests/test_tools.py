@@ -40,15 +40,38 @@ async def test_env_flag_enables_write_tools(monkeypatch):
     assert server.write_tools_enabled() is False
 
 
-async def test_list_tools_return_pagination_hints(api, read_server):
+async def test_pagination_without_headers_uses_page_fill(api, read_server):
     api.get("/v1/sims").mock(
         return_value=httpx.Response(200, json=[{"iccid": "1", "label": "a"}, {"iccid": "2", "label": "b"}])
     )
     async with Client(read_server) as c:
-        result = await c.call_tool("get_all_sims", {"page_size": 2, "fields": ["iccid"]})
-    data = result.data
-    assert data["items"] == [{"iccid": "1"}, {"iccid": "2"}]
-    assert data["has_more"] is True and data["next_page"] == 2
+        data = (await c.call_tool("get_all_sims", {"page_size": 2, "fields": ["iccid"]})).data
+        assert data["items"] == [{"iccid": "1"}, {"iccid": "2"}]
+        assert data["has_more"] is True and data["next_page"] == 2
+        short = (await c.call_tool("get_all_sims", {"page_size": 5})).data
+    assert short["has_more"] is False
+
+
+async def test_pagination_prefers_api_headers(api, read_server):
+    # A full final page must not claim another page exists.
+    api.get("/v1/sims").mock(
+        return_value=httpx.Response(
+            200,
+            json=[{"iccid": "1"}, {"iccid": "2"}],
+            headers={"X-Total-Pages": "1", "X-Total-Count": "2", "X-Current-Page": "1"},
+        )
+    )
+    async with Client(read_server) as c:
+        data = (await c.call_tool("get_all_sims", {"page_size": 2})).data
+    assert data["has_more"] is False and data["next_page"] is None
+    assert data["total_items"] == 2 and data["total_pages"] == 1
+
+
+async def test_products_fields_filter(api, read_server):
+    api.get("/v1/products").mock(return_value=httpx.Response(200, json=[{"id": 1, "name": "x", "price": 9}]))
+    async with Client(read_server) as c:
+        result = await c.call_tool("get_all_products", {"fields": ["id"]})
+    assert json.loads(result.content[0].text) == [{"id": 1}]
 
 
 async def test_event_pagination_uses_total_pages(api, read_server):
@@ -137,6 +160,29 @@ async def test_elicitation_decline_blocks_call(api, write_server):
     assert route.call_count == 0
 
 
+@pytest.mark.parametrize("value", ["yes", "true", 1])
+async def test_confirm_must_be_a_real_boolean(api, write_server, value):
+    route = api.post("/v1/orders").mock(return_value=httpx.Response(201, json={}))
+    async with Client(write_server) as c:
+        with pytest.raises(ToolError):
+            await c.call_tool("create_order", {"products": [{"productId": 1, "quantity": 1}], "confirm": value})
+    assert route.call_count == 0
+
+
+async def test_bulk_prompt_shows_targets_and_payment(api, write_server):
+    api.post("/v1/sims/topup").mock(return_value=httpx.Response(201))
+    seen = []
+
+    async def handler(message, response_type, params, context):
+        seen.append(message)
+        return ElicitResult(action="accept", content={"value": True})
+
+    other = "8988280666000000001"
+    async with Client(write_server, elicitation_handler=handler, mode="legacy") as c:
+        await c.call_tool("top_up_sims", {"iccids": [ICCID, other], "payment_method": "creditcard"})
+    assert ICCID in seen[0] and other in seen[0] and "creditcard" in seen[0]
+
+
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
 async def test_no_elicitation_support_requires_confirm_flag(api, write_server, mode):
     # "auto" negotiates the 2026-07-28 era (no server-initiated elicitation);
@@ -212,8 +258,16 @@ def _spec_operations() -> set[tuple[str, str]]:
 def test_every_api_call_exists_in_spec():
     source = Path(server.__file__).read_text()
     calls = re.findall(r'_api\(\s*"([A-Z]+)",\s*f?"([^"]+)"', source)
+    calls += [("GET", path) for path in re.findall(r'_api_paged\(\s*f?"([^"]+)"', source)]
     assert calls, "no API calls found"
     spec = _spec_operations()
     for method, path in calls:
         normalised = re.sub(r"\{[^}]+\}", "{}", path)
         assert (method, normalised) in spec, f"{method} {path} not in spec"
+
+
+def test_http_bind_guard():
+    server.check_http_bind("127.0.0.1", False)
+    server.check_http_bind("0.0.0.0", True)
+    with pytest.raises(SystemExit):
+        server.check_http_bind("0.0.0.0", False)

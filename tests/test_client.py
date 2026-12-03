@@ -28,20 +28,73 @@ async def test_token_is_cached(api):
 
 
 async def test_401_refreshes_token_once(api):
-    api.get("/v1/products").mock(side_effect=[httpx.Response(401), httpx.Response(200, json=[{"id": 1}])])
+    api["token"].mock(
+        side_effect=[
+            httpx.Response(200, json={"access_token": "old", "expires_in": 3600}),
+            httpx.Response(200, json={"access_token": "new", "expires_in": 3600}),
+        ]
+    )
+    route = api.get("/v1/products").mock(side_effect=[httpx.Response(401), httpx.Response(200, json=[{"id": 1}])])
     c = OneNCEClient("id", "secret", BASE)
     assert await c.request("GET", "/v1/products") == [{"id": 1}]
-    token_calls = [call for call in api.calls if call.request.url.path.endswith("/oauth/token")]
-    assert len(token_calls) == 2
+    assert [call.request.headers["Authorization"] for call in route.calls] == ["Bearer old", "Bearer new"]
 
 
-async def test_429_is_retried_for_post(api):
-    route = api.post("/v1/orders").mock(
-        side_effect=[httpx.Response(429, headers={"Retry-After": "1"}), httpx.Response(201, json={"ok": 1})]
+async def test_429_not_retried_for_post(api):
+    route = api.post("/v1/orders").mock(return_value=httpx.Response(429, headers={"Retry-After": "1"}))
+    c = OneNCEClient("id", "secret", BASE)
+    with pytest.raises(ToolError, match="429"):
+        await c.request("POST", "/v1/orders", json={})
+    assert route.call_count == 1
+
+
+async def test_429_retried_for_get(api):
+    route = api.get("/v1/products").mock(
+        side_effect=[httpx.Response(429, headers={"Retry-After": "1"}), httpx.Response(200, json=[])]
     )
     c = OneNCEClient("id", "secret", BASE)
-    assert await c.request("POST", "/v1/orders", json={}) == {"ok": 1}
+    assert await c.request("GET", "/v1/products") == []
     assert route.call_count == 2
+
+
+async def test_500_retried_for_get(api):
+    route = api.get("/v1/products").mock(side_effect=[httpx.Response(500), httpx.Response(200, json=[])])
+    c = OneNCEClient("id", "secret", BASE)
+    assert await c.request("GET", "/v1/products") == []
+    assert route.call_count == 2
+
+
+async def test_token_request_retries_on_429(api):
+    api["token"].mock(
+        side_effect=[httpx.Response(429), httpx.Response(200, json={"access_token": "t", "expires_in": 60})]
+    )
+    api.get("/v1/products").mock(return_value=httpx.Response(200, json=[]))
+    c = OneNCEClient("id", "secret", BASE)
+    assert await c.request("GET", "/v1/products") == []
+    assert api["token"].call_count == 2
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, text="not json"),
+        httpx.Response(200, json=["list"]),
+        httpx.Response(200, json={"expires_in": 60}),
+        httpx.Response(200, json={"access_token": 5}),
+    ],
+)
+async def test_malformed_auth_response_is_a_tool_error(api, response):
+    api["token"].mock(return_value=response)
+    c = OneNCEClient("id", "secret", BASE)
+    with pytest.raises(ToolError, match="authentication response"):
+        await c.request("GET", "/v1/products")
+
+
+async def test_bad_expires_in_falls_back(api):
+    api["token"].mock(return_value=httpx.Response(200, json={"access_token": "t", "expires_in": "soon"}))
+    api.get("/v1/products").mock(return_value=httpx.Response(200, json=[]))
+    c = OneNCEClient("id", "secret", BASE)
+    assert await c.request("GET", "/v1/products") == []
 
 
 async def test_5xx_not_retried_for_post(api):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 # 1NCE ICCIDs are 18-20 digits (with or without the Luhn check digit).
 Iccid = Annotated[
@@ -16,8 +16,9 @@ SimStatus = Literal["Enabled", "Disabled"]
 TopUpPaymentMethod = Literal["banktransfer", "creditcard", "monthlyinvoice", "boleto"]
 ExtensionPaymentMethod = Literal["banktransfer", "creditcard", "boleto"]
 LimitService = Literal["data", "smsMO", "smsMT"]
+# StrictBool: only the JSON boolean true counts, never "yes", 1 or "true".
 Confirm = Annotated[
-    bool,
+    StrictBool,
     Field(
         description=(
             "Set to true only after the user has explicitly approved this action. "

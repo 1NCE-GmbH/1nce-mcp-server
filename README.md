@@ -5,12 +5,12 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that le
 ## Features
 
 - **Full SIM lifecycle**: details, status, connectivity info, quotas, usage, events, SMS, limits, top ups, extensions, transfers.
-- **Read-only by default.** Write tools are not even registered unless you opt in with `ONCE_ENABLE_WRITE_TOOLS=true`.
+- **Read-only by default.** Write tools are not even registered unless you opt in with `ONCE_ENABLE_WRITE_TOOLS=true` or the `--enable-write-tools` flag.
 - **Approval for anything that costs money or affects many SIMs.** Orders, top ups, extensions, transfers, global limits and disabling a SIM ask the user first (MCP elicitation, or an explicit `confirm=true` fallback).
 - **Tool annotations** (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so clients can apply their own permission rules.
 - **Typed inputs.** ICCIDs, dates, statuses and order payloads are validated before any request is sent.
-- **Context-friendly output.** List tools return `{items, page, page_size, has_more, next_page}` and accept a `fields` filter. `get_sim_overview` replaces four separate calls.
-- **Robust HTTP layer.** OAuth token cached until shortly before expiry, one automatic re-auth on 401, retries with backoff on 429 (and on 5xx for non-POST requests), readable error messages.
+- **Context-friendly output.** Paginated list tools return `{items, page, page_size, has_more, next_page}` (taken from the API's `X-Total-Pages` header when present) and all list tools accept a `fields` filter. `get_all_products` is not paginated. `get_sim_overview` replaces four separate calls.
+- **Robust HTTP layer.** OAuth token cached until shortly before expiry, one automatic re-auth on 401, retries with backoff on 429 and 5xx for GET, PUT and DELETE (never for POST writes, which have no idempotency key), readable error messages.
 - **Transports**: stdio (default) and Streamable HTTP.
 
 ## Install
@@ -28,8 +28,8 @@ Create API credentials in the 1NCE portal and export them:
 ```bash
 export ONCE_CLIENT_ID="your_client_id"
 export ONCE_CLIENT_SECRET="your_client_secret"
-# optional, default is read-only:
-export ONCE_ENABLE_WRITE_TOOLS=true
+# optional, the server is read-only unless you opt in to write tools:
+# export ONCE_ENABLE_WRITE_TOOLS=true
 ```
 
 ## Run
@@ -65,7 +65,7 @@ Most MCP clients (Claude Desktop, Kiro, Cursor) accept this form:
 | Variable | Required | Description |
 |---|---|---|
 | `ONCE_CLIENT_ID`, `ONCE_CLIENT_SECRET` | yes | API credentials (OAuth client credentials) |
-| `ONCE_ENABLE_WRITE_TOOLS` | no | `true` registers the write tools. Default: off |
+| `ONCE_ENABLE_WRITE_TOOLS` | no | `true` registers the write tools (same as `--enable-write-tools`). Default: off |
 | `ONCE_API_URL` | no | Override the API base URL |
 
 ## Tools
@@ -138,12 +138,12 @@ Layout: `src/onece_mcp/client.py` (HTTP, auth, retries), `models.py` (typed inpu
 
 ## Security
 
-See [SECURITY.md](SECURITY.md). In short: credentials are account-wide, write tools are opt-in, and the HTTP transport has no built-in authentication, so keep it on loopback or behind an authenticating proxy.
+See [SECURITY.md](SECURITY.md). In short: credentials are account-wide, write tools are opt-in, and the HTTP transport has no built-in authentication. It binds to loopback and refuses other hosts unless you pass `--allow-unauthenticated`; use an authenticating proxy for remote access.
 
 ## Migrating from 1.x
 
 - `update_sim_status` is now `update_sim`; `status` is optional (the current status is kept).
-- List tools return `{items, page, ...}` instead of a bare list.
+- Paginated list tools return `{items, page, ...}` instead of a bare list.
 - `get_sim_usage` dates are optional.
 - Write tools are off unless `ONCE_ENABLE_WRITE_TOOLS=true`.
 - Spec files moved to `spec/`.
