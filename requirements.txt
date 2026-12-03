@@ -1,10 +1,4 @@
-# Dependencies for 1NCE IoT Platform MCP Server
-
-# FastMCP - MCP server framework
-fastmcp>=2.0.0
-
-# HTTP client for API calls
-httpx>=0.24.0
-
-# Type annotations
-typing-extensions>=4.0.0
+# Runtime dependencies. The source of truth is pyproject.toml (`pip install -e .`).
+fastmcp>=4.2,<5
+httpx>=0.27
+pydantic>=2.7
